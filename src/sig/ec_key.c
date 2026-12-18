@@ -129,7 +129,6 @@ err:
 	return ret;
 }
 
-#include <stdio.h>
 /*
  * Import a public key from a buffer with known EC parameters and algorithm
  * Note that no sanity check is performed by the function to verify key
