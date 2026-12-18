@@ -48,7 +48,7 @@ int ecgdsa_sign_raw(struct ec_sign_context *ctx, const u8 *input, u8 inputlen, u
         u8 hsize, r_len, s_len;
         bitcnt_t q_bit_len, p_bit_len, rshift;
         prj_pt kG;
-        int ret, iszero;
+        int ret, iszero, cmp;
         nn tmp, tmp2, s, e, kr, k, r;
 #ifdef USE_SIG_BLINDING
         /* b is the blinding mask */
@@ -140,6 +140,13 @@ int ecgdsa_sign_raw(struct ec_sign_context *ctx, const u8 *input, u8 inputlen, u
         if(nonce != NULL){
 		MUST_HAVE((noncelen <= (u8)(BYTECEIL(q_bit_len))), ret, err);
 		ret = nn_init_from_buf(&k, nonce, noncelen); EG(ret, err);
+		/* Reject out-of-range nonces (k == 0 or k >= q) without aborting in DEBUG mode */
+		ret = nn_iszero(&k, &iszero); EG(ret, err);
+		ret = nn_cmp(&k, q, &cmp); EG(ret, err);
+		if ((iszero) || (cmp >= 0)) {
+			ret = -1;
+			goto err;
+		}
         }
         else{
                 ret = ctx->rand(&k, q); EG(ret, err);

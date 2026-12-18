@@ -412,7 +412,7 @@ int _sm2_sign_finalize(struct ec_sign_context *ctx, u8 *sig, u8 siglen)
 	}
 
 	/* 7. If r + k is q, restart the process at step 3. */
-	ret = nn_add(&tmp, &r, q); EG(ret, err);
+	ret = nn_add(&tmp, &r, &k); EG(ret, err);
 	ret = nn_cmp(&tmp, q, &cmp); EG(ret, err);
 	if (cmp == 0) {
 		goto restart;

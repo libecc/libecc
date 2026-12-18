@@ -204,10 +204,15 @@ int _ecrdsa_sign_finalize(struct ec_sign_context *ctx, u8 *sig, u8 siglen)
 	u8 hsize, r_len, s_len;
 	int ret, iszero, cmp;
 	nn s, rx, ke, k, r, e;
+	nn_src_t e_for_eq;
 #ifdef USE_SIG_BLINDING
 	/* b is the blinding mask */
 	nn b, binv;
-	b.magic = binv.magic = WORD(0);
+	/* e_blind holds the per-attempt blinded copy of e, leaving the
+	 * persistent 'e' untouched across nonce-retry (goto restart) passes.
+	 */
+	nn e_blind;
+	b.magic = binv.magic = e_blind.magic = WORD(0);
 #endif /* USE_SIG_BLINDING */
 
 	kG.magic = WORD(0);
@@ -248,6 +253,33 @@ int _ecrdsa_sign_finalize(struct ec_sign_context *ctx, u8 *sig, u8 siglen)
 	dbg_priv_key_print("x", priv_key);
 	dbg_pub_key_print("Y", &(ctx->key_pair->pub_key));
 	dbg_ec_point_print("G", G);
+
+	/* 6. Compute e = OS2I(h) mod q. If e is 0, set e to 1.
+	 * Compute this once before the restart loop so that hash finalization
+	 * is not re-invoked on an already finalized context upon retry.
+	 */
+	ret = local_memset(h_buf, 0, hsize); EG(ret, err);
+	/* Since we call a callback, sanity check our mapping */
+	ret = hash_mapping_callbacks_sanity_check(ctx->h); EG(ret, err);
+	ret = ctx->h->hfunc_finalize(&(ctx->sign_data.ecrdsa.h_ctx), h_buf); EG(ret, err);
+	dbg_buf_print("H(m)", h_buf, hsize);
+	/* NOTE: this handles a discrepancy between ISO/IEC 14888-3 and
+	 * Russian standard based RFCs.
+	 */
+#ifndef USE_ISO14888_3_ECRDSA
+	ret = _reverse_endianness(h_buf, hsize); EG(ret, err);
+#endif
+	ret = nn_init_from_buf(&e, h_buf, hsize); EG(ret, err);
+	ret = local_memset(h_buf, 0, hsize); EG(ret, err);
+	ret = nn_mod(&e, &e, q); EG(ret, err);
+	ret = nn_iszero(&e, &iszero); EG(ret, err);
+	if (iszero) {
+		ret = nn_inc(&e, &e); EG(ret, err);
+	}
+	dbg_nn_print("e", &e);
+
+	/* By default (no blinding), step 7 below uses e as is */
+	e_for_eq = &e;
 
  restart:
 	/* 2. Get a random value k in ]0, q[ ... */
@@ -294,36 +326,18 @@ int _ecrdsa_sign_finalize(struct ec_sign_context *ctx, u8 *sig, u8 siglen)
 	/* Export r */
 	ret = nn_export_to_buf(sig, r_len, &r); EG(ret, err);
 
-	/* 6. Compute e = OS2I(h) mod q. If e is 0, set e to 1. */
-	ret = local_memset(h_buf, 0, hsize); EG(ret, err);
-	/* Since we call a callback, sanity check our mapping */
-	ret = hash_mapping_callbacks_sanity_check(ctx->h); EG(ret, err);
-	ret = ctx->h->hfunc_finalize(&(ctx->sign_data.ecrdsa.h_ctx), h_buf); EG(ret, err);
-	dbg_buf_print("H(m)", h_buf, hsize);
-	/* NOTE: this handles a discrepancy between ISO/IEC 14888-3 and
-	 * Russian standard based RFCs.
-	 */
-#ifndef USE_ISO14888_3_ECRDSA
-	ret = _reverse_endianness(h_buf, hsize); EG(ret, err);
-#endif
-	ret = nn_init_from_buf(&e, h_buf, hsize); EG(ret, err);
-	ret = local_memset(h_buf, 0, hsize); EG(ret, err);
-	ret = nn_mod(&e, &e, q); EG(ret, err);
-	ret = nn_iszero(&e, &iszero); EG(ret, err);
-	if (iszero) {
-		ret = nn_inc(&e, &e); EG(ret, err);
-	}
-	dbg_nn_print("e", &e);
-
 #ifdef USE_SIG_BLINDING
-	/* In case of blinding, we blind r and e */
+	/* Blind r in place (regenerated fresh on every attempt) and blind e
+	 * into the per-attempt e_blind, leaving the persistent e untouched
+	 * across retries. */
 	ret = nn_mod_mul(&r, &r, &b, q); EG(ret, err);
-	ret = nn_mod_mul(&e, &e, &b, q); EG(ret, err);
+	ret = nn_mod_mul(&e_blind, &e, &b, q); EG(ret, err);
+	e_for_eq = &e_blind;
 #endif /* USE_SIG_BLINDING */
 
 	/* Compute s = (rx + ke) mod q */
 	ret = nn_mod_mul(&rx, &r, x, q); EG(ret, err);
-	ret = nn_mod_mul(&ke, &k, &e, q); EG(ret, err);
+	ret = nn_mod_mul(&ke, &k, e_for_eq, q); EG(ret, err);
 	ret = nn_mod_add(&s, &rx, &ke, q); EG(ret, err);
 #ifdef USE_SIG_BLINDING
 	/* Unblind s */
@@ -358,6 +372,7 @@ int _ecrdsa_sign_finalize(struct ec_sign_context *ctx, u8 *sig, u8 siglen)
 #ifdef USE_SIG_BLINDING
 	nn_uninit(&b);
 	nn_uninit(&binv);
+	nn_uninit(&e_blind);
 #endif
 
 	/*
@@ -446,7 +461,7 @@ int _ecrdsa_verify_init(struct ec_verify_context *ctx,
 	ret = nn_iszero(&s, &iszero1); EG(ret, err);
 	ret = nn_iszero(&r, &iszero2); EG(ret, err);
 	ret = nn_cmp(&s, q, &cmp1); EG(ret, err);
-	ret = nn_cmp(&s, q, &cmp2); EG(ret, err);
+	ret = nn_cmp(&r, q, &cmp2); EG(ret, err);
 	MUST_HAVE((!iszero1) && (cmp1 < 0) && (!iszero2) && (cmp2 < 0), ret, err);
 
 	/* Initialize the remaining of verify context. */
