@@ -129,10 +129,10 @@ static int check_wycheproof_ecdsa(void)
 		/* Acceptable result: only trigger an informational warning */
 		if (t->result == 0) {
 			if(ret){
-				ecdsa_acceptable_valid++;
+				ecdsa_acceptable_invalid++;
 			}
 			else{
-				ecdsa_acceptable_invalid++;
+				ecdsa_acceptable_valid++;
 			}
 #ifdef VERBOSE_ACCEPTABLE
 			ext_printf("\t[~] ECDSA test %u / %s (verification %d while acceptable)\n", i, t->name, ret);
@@ -248,10 +248,10 @@ static int check_wycheproof_eddsa(void)
 		if (t->result == 0) {
 			OPENMP_LOCK();
 			if(ret){
-				eddsa_acceptable_valid++;
+				eddsa_acceptable_invalid++;
 			}
 			else{
-				eddsa_acceptable_invalid++;
+				eddsa_acceptable_valid++;
 			}
 #ifdef VERBOSE_ACCEPTABLE
 			ext_printf("\t[~] EDDSA test %u / %s (verification %d while acceptable)\n", i, t->name, ret);
@@ -497,9 +497,9 @@ err:
 /* Point decompression routine */
 static int uncompress_ecc_point(const ec_params *params, const u8 *peerpubkey, u8 peerpubkeylen, u8 *serialized_pub_key, u8 serialized_pub_key_size, int compression)
 {
-	int ret, sign, check;
+	int ret, sign, isodd;
 	fp x, tmp;
-	fp_t y;
+	fp_t y = NULL;
 	x.magic = tmp.magic = 0;
 
 	MUST_HAVE((params != NULL) && (peerpubkey != NULL) && (serialized_pub_key != NULL), ret, err);
@@ -516,12 +516,14 @@ static int uncompress_ecc_point(const ec_params *params, const u8 *peerpubkey, u
 	/* Compute the Weierstrass equation y^2 = x^3 + ax + b solutions */
 	ret = aff_pt_y_from_x(&tmp, &x, &x, &(params->ec_curve)); EG(ret, err);
 
-	/* Choose the square root depending on the compression information */
+	/* Choose the square root depending on the compression information (SEC 1 v2.0 Section 2.3.4) */
 	sign = (compression - 2);
 
-	ret = fp_cmp(&x, &tmp, &check); EG(ret, err);
+	ret = nn_isodd(&(x.fp_val), &isodd); EG(ret, err);
 
-	y = ((check > 0) == sign) ? &x : &tmp;
+	y = ((!!isodd) == (!!sign)) ? &x : &tmp;
+	ret = nn_isodd(&(y->fp_val), &isodd); EG(ret, err);
+	MUST_HAVE(((!!isodd) == (!!sign)), ret, err);
 
 	/* Export the point to our buffer */
 	ret = local_memcpy(&serialized_pub_key[0], &peerpubkey[0], (serialized_pub_key_size / 2)); EG(ret, err);
@@ -654,20 +656,36 @@ static int check_wycheproof_ecdh(void)
 		if(t->compressed > 0){
 			/* Uncompress the point */
 			ret = uncompress_ecc_point(&params, t->peerpubkey, (u8)(t->peerpubkeylen), serialized_pub_key, serialized_pub_key_size, t->compressed);
-			if ((ret) && (t->result >= 0)) {
-				ext_printf("[-] Error: ECDH tests error when uncompressing public key\n");
-				ext_printf("    (comment = %s)\n", t->comment);
-				ret = -1;
-				OPENMP_EG(ret, err);
+			if (ret) {
+				if (t->result >= 0) {
+					ext_printf("[-] Error: ECDH tests error when uncompressing public key\n");
+					ext_printf("    (comment = %s)\n", t->comment);
+					ret = -1;
+					OPENMP_EG(ret, err);
+				}
+				continue;
 			}
 		}
 		else{
 			/* No point compression is used, copy our raw buffer as public key */
-			if((t->peerpubkeylen != serialized_pub_key_size) && (t->result >= 0)){
-				ext_printf("[-] Error: ECDH tests error when checking our public key size, got %u instead of %u\n", t->peerpubkeylen, serialized_pub_key_size);
-				ext_printf("    (comment = %s)\n", t->comment);
-				ret = -1;
-				OPENMP_EG(ret, err);
+			if(t->peerpubkeylen != serialized_pub_key_size){
+				if(t->result >= 0){
+					ext_printf("[-] Error: ECDH tests error when checking our public key size, got %u instead of %u\n", t->peerpubkeylen, serialized_pub_key_size);
+					ext_printf("    (comment = %s)\n", t->comment);
+					ret = -1;
+					OPENMP_EG(ret, err);
+				}
+				/* Invalid vector with mismatched peer key size: pass true length to ecccdh_derive_secret when it fits in u8 */
+				if(t->peerpubkeylen <= 255U){
+					ret = ecccdh_derive_secret(&priv_key, t->peerpubkey, (u8)(t->peerpubkeylen), sharedsecret_check, sharedsecretsize);
+					if(!ret){
+						ext_printf("Error: ECDH tests error, secret derived OK while invalid\n");
+						ext_printf("    (comment = %s)\n", t->comment);
+						ret = -1;
+						OPENMP_EG(ret, err);
+					}
+				}
+				continue;
 			}
 			ret = local_memcpy(serialized_pub_key, t->peerpubkey, serialized_pub_key_size); OPENMP_EG(ret, err);
 		}
@@ -762,16 +780,25 @@ static int check_wycheproof_hmac(void)
 			ret = -1;
 			OPENMP_EG(ret, err);
 		}
-		if((hlen < t->taglen) && (t->result >= 0)){
-			ext_printf("[-] Error: HMAC tests error: size error %u < %u\n", hlen, t->taglen);
-			ext_printf("    (comment = %s)\n", t->comment);
-			ret = -1;
-			OPENMP_EG(ret, err);
+		if(hlen < t->taglen){
+			if(t->result >= 0){
+				ext_printf("[-] Error: HMAC tests error: size error %u < %u\n", hlen, t->taglen);
+				ext_printf("    (comment = %s)\n", t->comment);
+				ret = -1;
+				OPENMP_EG(ret, err);
+			}
+			continue;
 		}
 		/* Compare */
 		ret = are_equal(hmac_res, t->tag, t->taglen, &check); OPENMP_EG(ret, err);
 		if((!check) && (t->result >= 0)){
 			ext_printf("[-] Error: HMAC tests error when checking the computed tag, they differ\n");
+			ext_printf("    (comment = %s)\n", t->comment);
+			ret = -1;
+			OPENMP_EG(ret, err);
+		}
+		if(check && (t->result == -1)){
+			ext_printf("[-] Error: HMAC tests error, computed tag matches while invalid\n");
 			ext_printf("    (comment = %s)\n", t->comment);
 			ret = -1;
 			OPENMP_EG(ret, err);
@@ -799,40 +826,47 @@ err:
 
 int main(int argc, char *argv[])
 {
+	int ret = 0;
+
 	FORCE_USED_VAR(argc);
 	FORCE_USED_VAR(argv);
 
 	/**********************/
 	ext_printf("==== Checking ECDH =========== Imported = %u, Skipped = %u (valid = %u, invalid = %u, acceptable = %u)\n", NUM_WYCHEPROOF_ECDH_TESTS_IMPORTED, NUM_WYCHEPROOF_ECDH_TESTS_SKIPPED, NUM_WYCHEPROOF_ECDH_TESTS_VALID, NUM_WYCHEPROOF_ECDH_TESTS_INVALID, NUM_WYCHEPROOF_ECDH_TESTS_ACCEPTABLE);
-	if(check_wycheproof_ecdh()){
+	ret = check_wycheproof_ecdh();
+	if(ret){
 		goto err;
 	}
 	ext_printf("[+][%u] All ECDH tests went OK! (%u acceptable/valid, %u acceptable/invalid)\n", ecdh_all_performed, ecdh_acceptable_valid, ecdh_acceptable_invalid);
 	/**********************/
 	ext_printf("==== Checking XDH =========== Imported = %u, Skipped = %u (valid = %u, invalid = %u, acceptable = %u)\n", NUM_WYCHEPROOF_XDH_TESTS_IMPORTED, NUM_WYCHEPROOF_XDH_TESTS_SKIPPED, NUM_WYCHEPROOF_XDH_TESTS_VALID, NUM_WYCHEPROOF_XDH_TESTS_INVALID, NUM_WYCHEPROOF_XDH_TESTS_ACCEPTABLE);
-	if(check_wycheproof_xdh()){
+	ret = check_wycheproof_xdh();
+	if(ret){
 		goto err;
 	}
 	ext_printf("[+][%u] All XDH tests went OK! (%u acceptable/valid, %u acceptable/invalid)\n", xdh_all_performed, xdh_acceptable_valid, xdh_acceptable_invalid);
 	/**********************/
 	ext_printf("==== Checking ECDSA =========== Imported = %u, Skipped = %u (valid = %u, invalid = %u, acceptable = %u)\n", NUM_WYCHEPROOF_ECDSA_TESTS_IMPORTED, NUM_WYCHEPROOF_ECDSA_TESTS_SKIPPED, NUM_WYCHEPROOF_ECDSA_TESTS_VALID, NUM_WYCHEPROOF_ECDSA_TESTS_INVALID, NUM_WYCHEPROOF_ECDSA_TESTS_ACCEPTABLE);
-	if(check_wycheproof_ecdsa()){
+	ret = check_wycheproof_ecdsa();
+	if(ret){
 		goto err;
 	}
 	ext_printf("[+][%u] All ECDSA tests went OK! (%u acceptable/valid, %u acceptable/invalid)\n", ecdsa_all_performed, ecdsa_acceptable_valid, ecdsa_acceptable_invalid);
 	/**********************/
 	ext_printf("==== Checking EDDSA =========== Imported = %u, Skipped = %u (valid = %u, invalid = %u, acceptable = %u)\n", NUM_WYCHEPROOF_EDDSA_TESTS_IMPORTED, NUM_WYCHEPROOF_EDDSA_TESTS_SKIPPED, NUM_WYCHEPROOF_EDDSA_TESTS_VALID, NUM_WYCHEPROOF_EDDSA_TESTS_INVALID, NUM_WYCHEPROOF_EDDSA_TESTS_ACCEPTABLE);
-	if(check_wycheproof_eddsa()){
+	ret = check_wycheproof_eddsa();
+	if(ret){
 		goto err;
 	}
 	ext_printf("[+][%u] All EDDSA tests went OK! (%u acceptable/valid, %u acceptable/invalid)\n", eddsa_all_performed, eddsa_acceptable_valid, eddsa_acceptable_invalid);
 	/**********************/
 	ext_printf("==== Checking HMAC =========== Imported = %u, Skipped = %u (valid = %u, invalid = %u, acceptable = %u)\n", NUM_WYCHEPROOF_HMAC_TESTS_IMPORTED, NUM_WYCHEPROOF_HMAC_TESTS_SKIPPED, NUM_WYCHEPROOF_HMAC_TESTS_VALID, NUM_WYCHEPROOF_HMAC_TESTS_INVALID, NUM_WYCHEPROOF_HMAC_TESTS_ACCEPTABLE);
-	if(check_wycheproof_hmac()){
+	ret = check_wycheproof_hmac();
+	if(ret){
 		goto err;
 	}
 	ext_printf("[+][%u] All HMAC tests went OK! (%u acceptable/valid, %u acceptable/invalid)\n", hmac_all_performed, hmac_acceptable_valid, hmac_acceptable_invalid);
 
 err:
-	return 0;
+	return ret;
 }
