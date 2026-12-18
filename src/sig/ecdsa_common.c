@@ -879,7 +879,7 @@ int __ecdsa_public_key_from_sig(ec_pub_key *out_pub1, ec_pub_key *out_pub2, cons
 				const u8 *sig, u8 siglen, const u8 *hash, u8 hsize,
 	                        ec_alg_type key_type)
 {
-	int ret, iszero1, iszero2, cmp1, cmp2;
+	int ret, iszero1, iszero2, cmp, cmp1, cmp2;
 	prj_pt uG;
 	prj_pt_t Y1, Y2;
 	prj_pt_src_t G;
@@ -887,7 +887,7 @@ int __ecdsa_public_key_from_sig(ec_pub_key *out_pub1, ec_pub_key *out_pub2, cons
 	nn_src_t q, p;
 	bitcnt_t rshift, q_bit_len;
 	u8 q_len;
-	word_t order_multiplier = WORD(1);
+	word_t order_multiplier = WORD(0);
 
 	uG.magic = WORD(0);
 	u.magic = v.magic = e.magic = r.magic = s.magic = WORD(0);
@@ -923,22 +923,21 @@ restart:
 	MUST_HAVE(((!iszero1) && (cmp1 < 0) && !iszero2 && (cmp2 < 0)), ret, err);
 
 	/* Add a multiple of the order to r using our current order multiplier */
-	if(order_multiplier > 1){
-		int cmp;
-		ret = nn_init(&u, 0);
+	if(order_multiplier > 0){
+		ret = nn_init(&u, 0); EG(ret, err);
 		ret = nn_mul_word(&u, q, order_multiplier); EG(ret, err);
 		ret = nn_add(&r, &r, &u); EG(ret, err);
-		/* If we have reached > p, leave with an error */
-		ret = nn_cmp(&r, p, &cmp); EG(ret, err);
-		/* NOTE: we do not use a MUST_HAVE macro here since
-		 * this condition can nominally happen, and we do not want
-		 * a MUST_HAVE in debug mode (i.e. with an assert) to break
-		 * the execution flow.
-		 */
-		if(cmp < 0){
-			ret = -1;
-			goto err;
-		}
+	}
+	/* If we have reached >= p, leave with an error */
+	ret = nn_cmp(&r, p, &cmp); EG(ret, err);
+	/* NOTE: we do not use a MUST_HAVE macro here since
+	 * this condition can nominally happen, and we do not want
+	 * a MUST_HAVE in debug mode (i.e. with an assert) to break
+	 * the execution flow.
+	 */
+	if(cmp >= 0){
+		ret = -1;
+		goto err;
 	}
 
 	/*
