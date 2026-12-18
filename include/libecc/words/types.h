@@ -46,11 +46,13 @@
 #define IGNORE_RET_VAL(a) (a)
 #endif
 
-/* Macro to trick the compiler of thinking a variable is used.
+/* Macro to trick the compiler of thinking a variable is used
+ * without evaluating it (avoiding lvalue-to-rvalue conversion on
+ * uninitialized automatic variables, ISO C99 6.3.2.1p2).
  * Although this should not happen, sometimes because of #define
  * oddities we might force this.
  */
-#define FORCE_USED_VAR(a) ((void)(a))
+#define FORCE_USED_VAR(a) do { if (0) { (void)(a); } } while (0)
 
 #ifndef __cplusplus
 #define REGISTER register
