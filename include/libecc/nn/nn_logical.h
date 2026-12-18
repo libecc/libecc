@@ -44,7 +44,7 @@ ATTRIBUTE_WARN_UNUSED_RET static inline word_t nn_getbit_masked(nn_src_t in, bit
 {
         bitcnt_t widx = bit / WORD_BITS;
         u8 bidx = bit % WORD_BITS;
-        word_t r;
+        word_t r = WORD(0);
         /* NOTE: volatile to avoid optimization by the compiler */
         volatile word_t r_mask = 0;
         volatile word_t shift = 1;
@@ -56,7 +56,7 @@ ATTRIBUTE_WARN_UNUSED_RET static inline word_t nn_getbit_masked(nn_src_t in, bit
         MUST_HAVE((retval != NULL), ret, err);
 
         /* Get a random value for masking */
-        ret = get_unsafe_random((u8*)&r, sizeof(r));
+        ret = get_unsafe_random((u8*)&r, sizeof(r)); EG(ret, err);
         r_mask = r;
 
 err:
