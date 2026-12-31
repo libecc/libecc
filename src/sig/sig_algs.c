@@ -1099,7 +1099,25 @@ int ec_verify_bos_coster(verify_batch_scratch_pad *elements, u32 num, bitcnt_t b
 	 * one active entry is left) would silently drop those entries from
 	 * the accumulated sum.
 	 */
-	active = num;
+	/*
+	 * Entries that start with a zero scalar are not active: they can
+	 * never be zeroed out by a tie below, so counting them would keep
+	 * the loop running until the iteration cap forces the slow
+	 * fallback path (e.g. a batch where some signature S values are
+	 * zero). Count only nonzero scalars, and remember one survivor
+	 * for the degenerate cases of zero or one active entry.
+	 */
+	active = 0;
+	index1 = 0;
+	for(i = 0; i < num; i++){
+		int iszero = 0;
+		ret = nn_iszero(&elements[i].number, &iszero); EG(ret, err);
+		if(!iszero){
+			active++;
+			index1 = i;
+		}
+	}
+	i = 0;
 	while (active > 1) {
 		/* Sort the elements in descending order */
 		ret = _bubble_sort(elements, num); EG(ret, err);
